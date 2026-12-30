@@ -1,12 +1,42 @@
-import os,secrets,hmac,cv2,numpy as np,sqlite3,ipaddress
+import os,secrets,hmac,cv2,numpy as np,sqlite3,ipaddress,time,threading
 from pathlib import Path
 from urllib.parse import urlsplit
 from flask import Flask,request,session,render_template,jsonify,Response,send_from_directory,abort
 from storage import Store
 from vision import Faces
 from camera import Camera
-from robot import Robot
+from robot import ControllerRejected, Robot
+
+try:
+    import psutil
+except Exception:
+    psutil = None
+
 ROOT=Path(__file__).resolve().parent
+
+def ensure_default_runtime_settings(store):
+    """Migrate persisted preferences without touching evidence or biometric records."""
+    with store.connection() as db:
+        existing=dict(db.execute('SELECT key,value FROM settings').fetchall())
+        ip=existing.get('esp32_ip') or '10.100.122.155'
+        defaults={
+            'esp32_ip':ip,
+            'esp32_url':f'http://{ip}:81/stream',
+            'robot_url':f'http://{ip}/api/command',
+            'objects_enabled':'true',
+        }
+        db.executemany('INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)', defaults.items())
+        db.execute("DELETE FROM settings WHERE key IN ('operating_mode','camera_source','webcam_index')")
+
+
+def _memory_mb():
+    if psutil is None:
+        return None
+    try:
+        return round(psutil.Process(os.getpid()).memory_info().rss/(1024*1024),1)
+    except Exception:
+        return None
+
 
 def create_app(store=None,faces=None,camera=None,robot=None):
     app=Flask(__name__); app.secret_key=os.getenv('APP_SECRET') or secrets.token_hex(32); app.config.update(MAX_CONTENT_LENGTH=8*1024*1024,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Strict')
@@ -14,6 +44,36 @@ def create_app(store=None,faces=None,camera=None,robot=None):
     saved_settings=store.settings()
     if saved_settings['robot_url'] and hasattr(robot,'set_url'): robot.set_url(saved_settings['robot_url'])
     live_sessions={}
+    hw_anomaly_lock=threading.Lock()
+    hw_anomaly_state={'recorded':False,'alert_until':0.0,'timestamp':None}
+
+    def track_hardware_anomaly(robot_status):
+        now=time.monotonic()
+        detected=robot_status.get('anomaly_detected')
+        supported=bool(robot_status.get('anomaly_supported'))
+        with hw_anomaly_lock:
+            if supported and detected is True:
+                hw_anomaly_state['alert_until']=max(hw_anomaly_state['alert_until'],now+5.0)
+                if not hw_anomaly_state['recorded']:
+                    hw_anomaly_state['recorded']=True
+                    jpeg=camera.get_snapshot()
+                    source=robot_status.get('anomaly_source') or 'SHARED GPIO15'
+                    ev=store.event('Anomaly detected',f'ANOMALY DETECTED ({source}) [HARDWARE]',None,jpeg)
+                    hw_anomaly_state['timestamp']=ev.get('time')
+            elif supported and detected is False:
+                hw_anomaly_state['recorded']=False
+            banner_active=(detected is True) or (now<hw_anomaly_state['alert_until'])
+            return {
+                'anomaly_supported':supported,
+                'anomaly_detected':detected,
+                'anomaly_status':robot_status.get('anomaly_status','UNAVAILABLE'),
+                'anomaly_banner_status':'ANOMALY DETECTED' if banner_active else (robot_status.get('anomaly_status','UNAVAILABLE') if supported else 'UNAVAILABLE'),
+                'anomaly_source':robot_status.get('anomaly_source','UNAVAILABLE'),
+                'anomaly_timestamp':hw_anomaly_state['timestamp'],
+                'anomaly_alert_active':banner_active,
+                'anomaly_alert_remaining_s':max(0.0,round(hw_anomaly_state['alert_until']-now,1)) if banner_active else 0.0,
+            }
+
     # No login: restrict to this computer; retain per-browser CSRF protection.
     @app.before_request
     def guard():
@@ -34,20 +94,23 @@ def create_app(store=None,faces=None,camera=None,robot=None):
         return render_template('index.html',page=page,csrf=session.setdefault('csrf',secrets.token_hex(24)))
     @app.get('/video_feed')
     def video():
-        if not camera.stream_ready(): return jsonify(error='Camera stream is not ready'),409
+        if not camera.stream_ready():
+            if not (hasattr(camera,'wait_ready') and camera.status().get('status') in ('Connecting','Connected') and camera.wait_ready(1.5)):
+                return jsonify(error='Camera stream is not ready'),409
         return Response(camera.frames(),mimetype='multipart/x-mixed-replace; boundary=frame',headers={'Cache-Control':'no-store','X-Accel-Buffering':'no'})
     @app.get('/api/camera/snapshot')
     def snapshot():
         frame=camera.get_snapshot()
         return (Response(frame,mimetype='image/jpeg',headers={'Cache-Control':'no-store'}),200) if frame else (jsonify(error='Start the camera before live registration'),409)
     @app.get('/api/status')
-    def status(): return jsonify(camera.status()|{'registered':len(store.persons()),'alerts':sum(not x['reviewed'] for x in store.events())})
-    @app.post('/api/camera/frame')
-    def browser_camera_frame():
-        if not request.mimetype or request.mimetype.lower()!='image/jpeg':
-            return jsonify(error='Browser camera frames must be JPEG images'),415
-        accepted,error=camera.submit_browser_frame(request.get_data(cache=False),request.headers.get('X-Camera-Session',''))
-        return (jsonify(accepted=True),202) if accepted else (jsonify(error=error),409 if 'session' in error.lower() else 400)
+    def status():
+        r_status=robot.refresh_telemetry(force=True) if hasattr(robot,'refresh_telemetry') else robot.status()
+        anomaly_info=track_hardware_anomaly(r_status)
+        return jsonify(camera.status()|{
+            'registered':len(store.persons()),
+            'alerts':sum(not x['reviewed'] for x in store.events()),
+            'memory_mb':_memory_mb(),
+        }|anomaly_info)
     @app.route('/api/settings',methods=['GET','POST'])
     def settings():
         if request.method=='GET':
@@ -57,14 +120,17 @@ def create_app(store=None,faces=None,camera=None,robot=None):
                 camera_host=urlsplit(values['esp32_url']).hostname if values['esp32_url'] else None
                 robot_host=urlsplit(values['robot_url']).hostname if values['robot_url'] else None
                 if camera_host and (not robot_host or camera_host==robot_host): values['esp32_ip']=camera_host
+            values['hardware_connected']=bool(robot.status().get('connected'))
             return jsonify(values)
         body=request.get_json() or {}
-        camera_source=body.get('camera_source','webcam')
-        webcam_index=str(body.get('webcam_index','0')).strip()
         previous=store.settings()
         esp32_url=str(body.get('esp32_url',previous['esp32_url'])).strip()
         robot_url=str(body.get('robot_url',previous['robot_url'])).strip()
-        esp32_ip=str(body.get('esp32_ip',previous['esp32_ip'])).strip()
+        esp32_ip=str(body.get('esp32_ip','')).strip()
+        if esp32_ip and 'esp32_url' not in body:
+            esp32_url=''
+        if (esp32_ip or (esp32_url and '://' not in esp32_url)) and 'robot_url' not in body:
+            robot_url=''
         # Accept the simple IPv4 address used by the Settings form as well as
         # the legacy explicit esp32_ip field and full stream URLs.
         if esp32_url and '://' not in esp32_url:
@@ -82,25 +148,26 @@ def create_app(store=None,faces=None,camera=None,robot=None):
             except ValueError: return jsonify(error='Enter a valid ESP32 IPv4 address'),400
             esp32_url=esp32_url or f'http://{esp32_ip}:81/stream'
             robot_url=robot_url or f'http://{esp32_ip}/api/command'
-        objects_enabled=body.get('objects_enabled',str(previous.get('objects_enabled','false')).lower()=='true')
-        if camera_source not in ('webcam','esp32'): return jsonify(error='Choose Laptop Webcam or ESP32-CAM'),400
-        if not webcam_index.isdecimal(): return jsonify(error='Enter a valid webcam index'),400
+        objects_enabled=body.get('objects_enabled',previous.get('objects_enabled',False))
+        if isinstance(objects_enabled,str): objects_enabled=objects_enabled.lower()=='true'
         if not isinstance(objects_enabled,bool): return jsonify(error='Object detection setting must be on or off'),400
         for label,value in (('ESP32-CAM',esp32_url),('Robot Controller',robot_url)):
             if value:
                 parsed=urlsplit(value)
                 if parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password:
                     return jsonify(error=f'Enter a valid HTTP or HTTPS {label} URL'),400
+        esp32_ip=(urlsplit(esp32_url).hostname or '') if esp32_url else ''
         model_paths={}
         for field,label in (('hazard_model_path','hazard detection'),('pose_model_path','pose estimation')):
             value=str(body.get(field,previous.get(field,''))).strip()
             if value and (Path(value).name!=value or not value.lower().endswith(('.pt','.onnx'))):
                 return jsonify(error=f'Enter a model filename from the project models folder for {label}'),400
             model_paths[field]=value
-        values={'camera_source':camera_source,'webcam_index':webcam_index,'esp32_url':esp32_url,'esp32_ip':esp32_ip,'robot_url':robot_url,'objects_enabled':str(objects_enabled).lower(),**model_paths}
+        values={'esp32_url':esp32_url,'esp32_ip':esp32_ip,'robot_url':robot_url,'objects_enabled':str(objects_enabled).lower(),**model_paths}
         store.save_settings(values)
         if hasattr(robot,'set_url'): robot.set_url(robot_url)
         values['objects_enabled']=values['objects_enabled']=='true'
+        values['hardware_connected']=bool(robot.status().get('connected'))
         return jsonify(saved=True,settings=values)
     @app.post('/api/robot/test')
     def robot_test():
@@ -111,34 +178,69 @@ def create_app(store=None,faces=None,camera=None,robot=None):
     @app.post('/api/robot/connect')
     def robot_connect():
         result=robot.connect()
-        return (jsonify(result),200) if result.get('connected') else (jsonify(result),409)
+        if not result.get('connected'):
+            return jsonify(result|{'error':result.get('error') or 'Firmware network is not ready for controller activation'}),409
+        return jsonify(result|track_hardware_anomaly(result))
     @app.post('/api/robot/disconnect')
     def robot_disconnect():
         return jsonify(robot.disconnect())
     @app.get('/api/telemetry')
     def telemetry():
-        result=robot.refresh_telemetry() if getattr(robot,'enabled',False) and getattr(robot,'url','') else robot.status()
+        result=robot.refresh_telemetry(force=True)
         hardware=result.get('telemetry') or {}
-        return jsonify(hardware|{key:result.get(key) for key in ('configured','connected','reachable','error','safety_ready','manual_available','autonomous_available')})
+        return jsonify(hardware|track_hardware_anomaly(result)|{
+            key:result.get(key) for key in ('configured','connected','reachable','error','safety_ready',
+                                           'manual_available','autonomous_available','camera_only_firmware')
+        })
+    @app.post('/api/robot/speed')
+    def robot_speed():
+        speed_percent=(request.get_json() or {}).get('speed_percent')
+        try:
+            result=robot.set_speed(speed_percent)
+            return jsonify(result|track_hardware_anomaly(result))
+        except ControllerRejected as e:
+            return jsonify(robot.status()|{'error':str(e)}),409
+        except ValueError as e:
+            return jsonify(error=str(e)),400
+        except Exception as e:
+            return jsonify(error=str(e)),409
+    @app.get('/api/diagnostics')
+    def diagnostics():
+        return jsonify(settings=store.settings(),camera=camera.status(),robot=robot.status(),
+                       memory_mb=_memory_mb(),counts={'persons':len(store.persons()),'events':len(store.events())})
     @app.post('/api/view')
     def set_view():
         try: return jsonify(view=camera.set_view((request.get_json() or {}).get('view')))
         except ValueError as e: return jsonify(error=str(e)),400
+    @app.post('/api/display_size')
+    def set_display_size():
+        if not hasattr(camera,'set_display_size'):
+            return jsonify(display_size=(request.get_json() or {}).get('display_size','fit'))
+        try: return jsonify(display_size=camera.set_display_size((request.get_json() or {}).get('display_size')))
+        except ValueError as e: return jsonify(error=str(e)),400
     @app.post('/api/start')
     def start():
         body=request.get_json() or {}; settings=store.settings()
-        source_type=settings['camera_source']
-        if source_type=='esp32':
-            source=settings['esp32_url']
-            if not source: return jsonify(error='Add the ESP32-CAM streaming URL in Settings before starting the camera'),400
-            started=camera.start(source,bool(body.get('objects',settings['objects_enabled'])))
-        else:
-            browser_session=str(body.get('browser_session',''))
-            if len(browser_session)<24: return jsonify(error='Browser webcam permission and a valid camera session are required'),400
-            started=camera.start_browser(bool(body.get('objects',settings['objects_enabled'])),browser_session)
+        objects=bool(body.get('objects',settings['objects_enabled']))
+        source=settings['esp32_url']
+        if not source:
+            return jsonify(error='Add the ESP32-CAM streaming URL in Settings before starting the camera'),400
+        started=camera.start(source,objects)
         if not started:
             state=camera.status()
             return jsonify(started=False,error=state.get('error') or 'Camera is already running or stopping',status=state.get('status')),409
+        return jsonify(started=True,status='Connecting')
+    @app.post('/api/camera/reconnect')
+    def reconnect_camera():
+        body=request.get_json() or {}; settings=store.settings()
+        objects=bool(body.get('objects',settings['objects_enabled']))
+        source=settings['esp32_url']
+        if not source:
+            return jsonify(error='Add the ESP32-CAM streaming URL in Settings before starting the camera'),400
+        started=camera.reconnect(source,objects)
+        if not started:
+            state=camera.status()
+            return jsonify(started=False,error=state.get('error') or 'Camera could not reconnect',status=state.get('status')),409
         return jsonify(started=True,status='Connecting')
     @app.post('/api/stop')
     def stop():
@@ -222,16 +324,33 @@ def create_app(store=None,faces=None,camera=None,robot=None):
         response=send_from_directory(store.root/kind,ident+'.jpg'); response.headers['Cache-Control']='no-store'; return response
     @app.get('/api/robot')
     def robot_status():
-        if hasattr(robot,'touch_control_client'): robot.touch_control_client()
-        result=robot.refresh_telemetry() if getattr(robot,'enabled',False) and getattr(robot,'url','') else robot.status()
-        return jsonify(result)
+        result=robot.refresh_telemetry(force=True)
+        if result.get('connected'):
+            robot.touch_control_client()
+        return jsonify(result|track_hardware_anomaly(result))
     @app.post('/api/robot')
     def robot_command():
+        body=request.get_json() or {}
+        cmd=body.get('command')
         try:
-            if hasattr(robot,'touch_control_client'): robot.touch_control_client()
-            return jsonify(robot.command((request.get_json() or {}).get('command')))
-        except Exception as e: return jsonify(error=str(e)),400
+            robot.touch_control_client()
+            if cmd in ('forward','backward','left','right','autonomous','reset'):
+                revision=body.get('expected_revision')
+                if type(revision) is not int:
+                    return jsonify(error='Refresh controller telemetry before sending this command'),409
+                result=robot.command(cmd,revision=revision,boot=body.get('expected_boot'))
+            else:
+                result=robot.command(cmd)
+            return jsonify(result|track_hardware_anomaly(result))
+        except ControllerRejected as e:
+            return jsonify(robot.status()|{'error':str(e)}),409
+        except ValueError as e:
+            return jsonify(error=str(e)),400
+        except Exception as e:
+            return jsonify(error=str(e)),409
     return app
+
+
 if __name__=='__main__':
     try:
         port=int(os.getenv('APP_PORT','5100'))
@@ -239,7 +358,10 @@ if __name__=='__main__':
         raise SystemExit('APP_PORT must be a number between 1 and 65535') from error
     if not 1<=port<=65535:
         raise SystemExit('APP_PORT must be a number between 1 and 65535')
+    ensure_default_runtime_settings(Store(ROOT/'data'))
+    store=Store(ROOT/'data'); faces=Faces(ROOT/'models'); camera=Camera(store,faces,ROOT/'models')
+    camera.warmup_async(objects=store.settings().get('objects_enabled',True))
     try:
-        create_app().run(host='127.0.0.1',port=port,threaded=True,debug=False,use_reloader=False)
+        create_app(store=store,faces=faces,camera=camera).run(host='127.0.0.1',port=port,threaded=True,debug=False,use_reloader=False)
     except OSError as error:
         raise SystemExit(f'Unable to start the Flask server on 127.0.0.1:{port}: {error}. Check for another server using this port or set APP_PORT.') from error

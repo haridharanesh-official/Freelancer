@@ -72,33 +72,12 @@ class Web(unittest.TestCase):
             self.assertEqual(camera.started,[])
             result=c.post('/api/settings',json={'camera_source':'webcam','webcam_index':'0','esp32_url':'','robot_url':'http://controller.example','objects_enabled':True},headers=headers)
             self.assertEqual(result.status_code,200)
-            browser_token='b'*48
-            self.assertEqual(c.post('/api/start',json={'browser_session':browser_token},headers=headers).json['started'],True)
-            self.assertEqual(camera.browser_started,[(True,browser_token)])
+            self.assertEqual(c.post('/api/start',json={'browser_session':'b'*48},headers=headers).status_code,400)
+            self.assertEqual(camera.browser_started,[])
             self.assertEqual(camera.started,[])
             self.assertEqual(store.settings()['robot_url'],'http://controller.example')
             self.assertEqual(store.persons()[0]['id'],person['id'])
             self.assertEqual(store.events()[0]['id'],event['id'])
-
-    def test_browser_camera_session_requires_token_and_accepts_only_session_frames(self):
-        with tempfile.TemporaryDirectory() as d:
-            camera=FakeCamera()
-            app=create_app(store=Store(d),faces=FakeFaces(),camera=camera); app.testing=True; client=app.test_client()
-            client.get('/dashboard')
-            with client.session_transaction() as state: token=state['csrf']
-            headers={'X-CSRF-Token':token}
-            self.assertEqual(client.post('/api/start',json={},headers=headers).status_code,400)
-            browser_token='f'*48
-            started=client.post('/api/start',json={'browser_session':browser_token},headers=headers)
-            self.assertEqual(started.status_code,200)
-            self.assertEqual(camera.started,[])
-            self.assertEqual(camera.browser_started,[(False,browser_token)])
-            wrong=client.post('/api/camera/frame',data=b'jpeg',headers=headers|{'X-Camera-Session':'x'*48,'Content-Type':'image/jpeg'})
-            self.assertEqual(wrong.status_code,409)
-            good=client.post('/api/camera/frame',data=b'jpeg',headers=headers|{'X-Camera-Session':browser_token,'Content-Type':'image/jpeg'})
-            self.assertEqual(good.status_code,202)
-            invalid=client.post('/api/camera/frame',data=b'not-jpeg',headers=headers|{'X-Camera-Session':browser_token,'Content-Type':'image/jpeg'})
-            self.assertEqual(invalid.status_code,400)
 
     def test_rover_ip_builds_camera_and_control_urls_and_telemetry_commands(self):
         import json
@@ -137,7 +116,7 @@ class Web(unittest.TestCase):
                 direct=client.get('/api/telemetry')
                 self.assertEqual(direct.json['distance_cm'],85.0)
                 self.assertTrue(direct.json['camera_ready'])
-                move=client.post('/api/robot',json={'command':'forward'},headers=headers)
+                move=client.post('/api/robot',json={'command':'forward','expected_revision':12},headers=headers)
                 self.assertEqual(move.status_code,200)
                 payload=json.loads(calls[-1].data)
                 self.assertEqual(payload['expected_revision'],12)
@@ -154,7 +133,7 @@ class Web(unittest.TestCase):
             self.assertEqual(result.status_code,400)
             self.assertIn('IPv4',result.json['error'])
 
-    def test_separate_hardware_urls_save_while_webcam_remains_selected(self):
+    def test_separate_hardware_urls_save(self):
         from robot import Robot
         with tempfile.TemporaryDirectory() as d:
             store=Store(d); robot=Robot()
@@ -166,41 +145,6 @@ class Web(unittest.TestCase):
             self.assertEqual(store.settings()['esp32_url'],'http://camera.local:81/stream')
             self.assertEqual(store.settings()['robot_url'],'http://rover.local/api/command')
             self.assertEqual(robot.url,'http://rover.local')
-            self.assertEqual(store.settings()['webcam_index'],'0')
-            robot.close()
-
-    def test_webcam_and_settings_work_with_both_hardware_urls_empty(self):
-        from robot import Robot
-        with tempfile.TemporaryDirectory() as d:
-            store=Store(d); camera=FakeCamera(); robot=Robot()
-            app=create_app(store=store,faces=FakeFaces(),camera=camera,robot=robot); app.testing=True; client=app.test_client()
-            page=client.get('/settings')
-            for control in (b'id="sourceType"',b'id="esp32Source"',b'id="robotUrl"',b'id="testRobot"',b'id="settings"'):
-                self.assertIn(control,page.data)
-            for removed_control in (b'id="esp32Ip"',b'id="hazardModel"',b'id="poseModel"',b'id="connectRobot"',b'id="disconnectRobot"'):
-                self.assertNotIn(removed_control,page.data)
-            with client.session_transaction() as state: token=state['csrf']
-            headers={'X-CSRF-Token':token}
-            saved=client.post('/api/settings',json={'camera_source':'webcam','webcam_index':'0','esp32_url':'','robot_url':'','esp32_ip':'','objects_enabled':False},headers=headers)
-            self.assertEqual(saved.status_code,200)
-            self.assertEqual(robot.url,'')
-            self.assertEqual(client.get('/api/settings').json['esp32_url'],'')
-            with patch('robot.urllib.request.urlopen') as network:
-                browser_token='e'*48
-                started=client.post('/api/start',json={'browser_session':browser_token},headers=headers)
-                self.assertEqual(started.status_code,200)
-                self.assertEqual(camera.browser_started[-1],(False,browser_token))
-                self.assertEqual(camera.started,[])
-                frame=client.post('/api/camera/frame',data=b'jpeg',headers={'X-CSRF-Token':token,'X-Camera-Session':browser_token,'Content-Type':'image/jpeg'})
-                self.assertEqual(frame.status_code,202)
-                self.assertFalse(client.get('/api/robot').json['connected'])
-                test_result=client.post('/api/robot/test',json={},headers=headers)
-                self.assertEqual(test_result.status_code,409,test_result.get_data(as_text=True))
-                network.assert_not_called()
-            saved=client.post('/api/settings',json={'camera_source':'esp32','esp32_url':'192.168.4.1','robot_url':''},headers=headers)
-            self.assertEqual(saved.status_code,200)
-            self.assertEqual(store.settings()['esp32_url'],'http://192.168.4.1:81/stream')
-            self.assertEqual(store.settings()['robot_url'],'http://192.168.4.1/api/command')
             robot.close()
 
     def test_camera_start_request_returns_while_capture_initializes(self):
@@ -209,16 +153,13 @@ class Web(unittest.TestCase):
             app=create_app(store=store,faces=faces,camera=camera); app.testing=True; c=app.test_client()
             self.assertEqual(c.get('/dashboard').status_code,200)
             with c.session_transaction() as s: token=s['csrf']
-            browser_token='c'*48
+            camera._capture_candidates = lambda source: [('Test Camera', TestCapture)]
+            store.save_settings({'esp32_url':'http://camera.test:81/stream'})
             started=time.monotonic()
-            with patch('camera.cv2.VideoCapture',side_effect=AssertionError('browser capture must not open OpenCV camera')):
-                response=c.post('/api/start',json={'browser_session':browser_token},headers={'X-CSRF-Token':token})
+            response=c.post('/api/start',json={},headers={'X-CSRF-Token':token})
             elapsed=time.monotonic()-started
             self.assertEqual(response.status_code,200)
             self.assertLess(elapsed,.3)
-            encoded=cv2.imencode('.jpg',np.full((96,160,3),100,np.uint8))[1].tobytes()
-            uploaded=c.post('/api/camera/frame',data=encoded,headers={'X-CSRF-Token':token,'X-Camera-Session':browser_token,'Content-Type':'image/jpeg'})
-            self.assertEqual(uploaded.status_code,202)
             deadline=time.monotonic()+2
             while camera.status()['status']!='Connected' and time.monotonic()<deadline: time.sleep(.02)
             self.assertEqual(camera.status()['status'],'Connected')
@@ -232,10 +173,10 @@ class Web(unittest.TestCase):
             app=create_app(store=store,faces=faces,camera=camera); app.testing=True; c=app.test_client()
             self.assertEqual(c.get('/dashboard').status_code,200)
             with c.session_transaction() as s: token=s['csrf']
-            response=c.post('/api/start',json={'browser_session':'d'*48},headers={'X-CSRF-Token':token})
+            camera._capture_candidates = lambda source: [('Test Camera', TestCapture)]
+            store.save_settings({'esp32_url':'http://camera.test:81/stream'})
+            response=c.post('/api/start',json={},headers={'X-CSRF-Token':token})
             self.assertEqual(response.status_code,200)
-            frame=cv2.imencode('.jpg',np.zeros((80,120,3),np.uint8))[1].tobytes()
-            self.assertEqual(c.post('/api/camera/frame',data=frame,headers={'X-CSRF-Token':token,'X-Camera-Session':'d'*48,'Content-Type':'image/jpeg'}).status_code,202)
             self.assertTrue(faces.entered.wait(2))
             started=time.monotonic()
             status=c.get('/api/status')
